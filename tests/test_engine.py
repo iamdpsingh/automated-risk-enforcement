@@ -132,3 +132,35 @@ def test_outstanding_order_count_no_false_netting_and_reset_guard(example, tmp_p
                 "expected_revision": s.store.snapshot()["revision"],
             }
         )
+
+
+def test_partial_settlement_atomically_replaces_reserved_exposure(example, tmp_path):
+    s, now, risk = setup(example, tmp_path)
+
+    def apply(c):
+        return s.store.apply(c, s.transition)
+
+    assert apply(reserve("o", now))["result"]["approved"]
+    report = {**risk, "positions": [{"symbol": "SYN", "quantity": "6", "mark": "100"}]}
+    command = {
+        "id": "partial",
+        "action": "settle",
+        "order_id": "o",
+        "remaining_quantity": "4",
+        "risk": report,
+    }
+    assert apply(command)["result"]["remaining_quantity"] == "4" and apply(command)["duplicate"]
+    state = s.store.snapshot()["state"]
+    assert (
+        state["reservations"]["o"]["notional"] == "400"
+        and state["risk"]["positions"][0]["quantity"] == "6"
+    )
+    assert "gross_notional" in apply(reserve("new", now, quantity="6"))["result"]["reasons"]
+    with pytest.raises(ValueError):
+        apply({**command, "id": "wrong_quantity", "remaining_quantity": "0"})
+    assert s.store.snapshot()["state"]["reservations"]["o"]["quantity"] == "4"
+    completed = {**report, "positions": [{"symbol": "SYN", "quantity": "10", "mark": "100"}]}
+    apply({**command, "id": "complete", "remaining_quantity": "0", "risk": completed})
+    assert s.store.snapshot()["state"]["reservations"]["o"]["status"] == "settled"
+    with pytest.raises(ValueError):
+        apply({**command, "id": "already_settled"})

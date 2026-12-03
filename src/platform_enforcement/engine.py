@@ -113,6 +113,46 @@ class Enforcement:
                 raise ValueError("Reset requires CAS, fresh healthy risk and no open reservations")
             state.update(kill=False, kill_reason=None)
             return {"kill": False}
+        if action == "settle":
+            reservation = state["reservations"][c["order_id"]]
+            remaining = num(c["remaining_quantity"], minimum=0)
+            old_quantity = Decimal(reservation["quantity"])
+            if (
+                reservation["status"] != "open"
+                or remaining >= old_quantity
+                or not self.fresh(c["risk"]["timestamp"], state["rules"]["max_age_seconds"])
+            ):
+                raise ValueError("Open reservation, positive fill and fresh risk report required")
+            old_held = sum(
+                (
+                    num(p["quantity"])
+                    for p in state["risk"]["positions"]
+                    if p["symbol"] == reservation["symbol"]
+                ),
+                num("0"),
+            )
+            new_held = sum(
+                (
+                    num(p["quantity"])
+                    for p in c["risk"]["positions"]
+                    if p["symbol"] == reservation["symbol"]
+                ),
+                num("0"),
+            )
+            signed_fill = (old_quantity - remaining) * (1 if reservation["side"] == "buy" else -1)
+            if new_held != old_held + signed_fill:
+                raise ValueError("Settlement position change must match filled reserved quantity")
+            updated = self.transition(state, {"action": "risk_update", "risk": c["risk"]})
+            reservation.update(
+                quantity=str(remaining),
+                notional=str(remaining * Decimal(reservation["price"])),
+                status="open" if remaining else "settled",
+            )
+            return {
+                "settled": c["order_id"],
+                "remaining_quantity": str(remaining),
+                "kill": updated["kill"],
+            }
         if action == "release":
             reservation = state["reservations"][c["order_id"]]
             if reservation["status"] != "open":
@@ -186,6 +226,7 @@ class Enforcement:
                 "side": o["side"],
                 "quantity": str(quantity),
                 "notional": str(notional),
+                "price": str(price),
                 "rule_version": rules["version"],
             }
         return {
@@ -201,7 +242,17 @@ def analyze(request):
     obj(
         request,
         ["action"],
-        ["id", "expected_revision", "rules", "connected", "risk", "reason", "order_id", "order"],
+        [
+            "id",
+            "expected_revision",
+            "rules",
+            "connected",
+            "risk",
+            "reason",
+            "order_id",
+            "remaining_quantity",
+            "order",
+        ],
     )
     system = Enforcement(os.environ.get("ENFORCEMENT_ROOT", ".local/enforcement"))
     if request["action"] == "snapshot":
